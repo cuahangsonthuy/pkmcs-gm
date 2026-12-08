@@ -19,7 +19,7 @@
 
   // ------------------------------------------------------------------ settings
   var KEY = 'gmtool.v1';
-  var S = { freeShop: false, freeBerry: false, freeInc: false, freeGacha: false, speed: 1, dmg: 1, scale: 1, side: 'R', y: 0.35, open: false };
+  var S = { freeShop: false, freeBerry: false, freeInc: false, freeGacha: false, dexAll: true, freeArena: false, freeComp: false, speed: 1, dmg: 1, scale: 1, side: 'R', y: 0.35, open: false };
   try { var raw = localStorage.getItem(KEY); if (raw) { var o = JSON.parse(raw); for (var k in S) if (o && o[k] !== undefined) S[k] = o[k]; } } catch (e) { }
   if ([1, 3, 5].indexOf(S.speed) < 0) S.speed = 1;
   if ([1, 5, 10].indexOf(S.dmg) < 0) S.dmg = 1;
@@ -56,7 +56,29 @@
       if (S.freeGacha) return { t1: 0, t10: 0 };
       return origCost.apply(this, arguments);
     };
+    var ALLDEX = null;
+    function allDex() { if (!ALLDEX) { ALLDEX = {}; for (var d = 1; d <= 1025; d++) ALLDEX[d] = true; } return ALLDEX; }
+    var hasOwn = Object.prototype.hasOwnProperty;
+    // The game only lets you recruit species already in the "defeated" Pokedex ledger, so Legendary species that
+    // were never defeated are missing from the pool and the pity counter can never fire. Show the pool a full ledger
+    // for the duration of the pull, then put the real ledger back (plus the species that were just recruited).
     gc.pull = function (save, n, gen, use) {
+      if (!S.dexAll || !save) return pullTickets.apply(this, arguments);
+      var had = hasOwn.call(save, 'pkmsvvDefeatedDex'), prev = save.pkmsvvDefeatedDex, res = null;
+      save.pkmsvvDefeatedDex = allDex();
+      try { res = pullTickets.apply(this, arguments); }
+      finally {
+        var cur = save;
+        if (had && prev && typeof prev === 'object') {
+          var keep = {}; for (var kk in prev) keep[kk] = prev[kk];
+          if (res && res.length) for (var r = 0; r < res.length; r++) if (res[r] && res[r].dex) keep[res[r].dex] = true;
+          cur.pkmsvvDefeatedDex = keep;
+        } else if (hasOwn.call(cur, 'pkmsvvDefeatedDex')) { delete cur.pkmsvvDefeatedDex; }
+        try { if (res && g.DB && g.DB.save === cur) g.DB.commit(true); } catch (e) { }
+      }
+      return res;
+    };
+    function pullTickets(save, n, gen, use) {
       if (!S.freeGacha || !save) return origPull.apply(this, arguments);
       // The real routine always takes tickets: lend only what is missing, then put the exact original
       // counts back. Re-read save.tickets afterwards: other game layers may commit a copy of the save.
@@ -75,7 +97,7 @@
       }
       if (res) say('Chiêu mộ miễn phí ×' + n + ' (không tốn vé)');
       return res;
-    };
+    }
     gc.__gm = true;
   }
 
@@ -148,12 +170,34 @@
     E.prototype.hurt = wrapped;
   }
 
+  function hookPippi(g) {
+    var P = g.PKMSVVPippi;
+    if (!P || P.__gm || typeof P.train !== 'function') return;
+    var orig = P.train, KEYS = ['heal', 'buff', 'slow', 'shield', 'cousin'];
+    try {
+      P.train = function (save, key, commit) {
+        if (!S.freeComp || !save || KEYS.indexOf(key) < 0) return orig.apply(this, arguments);
+        if (key === 'cousin' && P.cousinStoryReady && !P.cousinStoryReady(save)) return orig.apply(this, arguments);
+        var p = P.data(save);
+        if (!p || !p.training || p.training[key] >= 3) return orig.apply(this, arguments);
+        var before = p.training[key];
+        p.training[key] = before + 1;                      // no training point and no Bond level needed
+        try { if (typeof commit === 'function' && commit() === false) throw new Error('save'); }
+        catch (e) { p.training[key] = before; return { ok: false, reason: 'save' }; }
+        say('Nâng cấp bạn đồng hành miễn phí: ' + key + ' → ' + p.training[key] + '/3');
+        return { ok: true, level: p.training[key], points: P.trainingPoints ? P.trainingPoints(save) : 0 };
+      };
+      P.__gm = true;
+    } catch (e) { }
+  }
+
   function installHooks() {
     var g = G_();
     if (!g) return;
     try { hookGacha(g); } catch (e) { }
     try { hookShop(g); } catch (e) { }
     try { hookBerry(g); } catch (e) { }
+    try { hookPippi(g); } catch (e) { }
     try { hookDamage(g); } catch (e) { }
   }
 
@@ -198,6 +242,84 @@
     }
     if (btn.disabled && next) btn.disabled = false;
   }
+  // ---- Arena Points (Mega / Dynamax / Gigantamax / Z / Tera machine). The spin lives in a closure, so lend the
+  // missing 100 points while the machine is on screen; after a spend, hand the 100 back.
+  var arLoan = 0, arPrev = null, AR_COST = 100;
+  function arenaTick(g) {
+    var s = g.DB && g.DB.save, a = s && s.arenaGacha;
+    if (!a || !Number.isSafeInteger(a.points)) { arLoan = 0; arPrev = null; return; }
+    var b = document.getElementById('pkmsvv-mega-gacha-pull');
+    var vis = !!(b && b.isConnected && b.getBoundingClientRect().width > 0);
+    function setPts(v, commit) { a.points = Math.max(0, v); if (commit) { try { g.DB.commit(true); } catch (e) { } } }
+    if (!S.freeArena || !vis) {
+      if (arLoan > 0) { setPts(a.points - arLoan, true); }
+      arLoan = 0; arPrev = null; return;
+    }
+    if (arPrev != null && a.points < arPrev) {                // the game just charged a spin / purchase
+      setPts(a.points + AR_COST - arLoan, true);
+      arLoan = 0;
+      say('Quay Arena miễn phí (hoàn ' + AR_COST + ' Điểm Arena)');
+    }
+    if (a.points < AR_COST) { arLoan += AR_COST - a.points; setPts(AR_COST, false); }
+    arPrev = a.points;
+    if (b.disabled && b.dataset.pkmsvvRepeatBusy !== '1') b.disabled = false;
+  }
+  // a loan must never outlive the app going to the background
+  function repayAll() {
+    try {
+      var g = G_(), s = g && g.DB && g.DB.save;
+      if (!s) return;
+      if (arLoan > 0 && s.arenaGacha) { s.arenaGacha.points = Math.max(0, s.arenaGacha.points - arLoan); arLoan = 0; arPrev = null; g.DB.commit(true); }
+      if (incLoan > 0 && s.pkmsvvCoopLab) { s.pkmsvvCoopLab = Object.assign({}, s.pkmsvvCoopLab, { coopCoins: Math.max(0, s.pkmsvvCoopLab.coopCoins - incLoan) }); incLoan = 0; g.DB.commit(true); }
+    } catch (e) { }
+  }
+  document.addEventListener('visibilitychange', function () { if (document.hidden) repayAll(); });
+  window.addEventListener('pagehide', repayAll);
+
+  // ---- instant egg hatching: injects a "complete now" button next to every egg (and one for all eggs).
+  function finishEggs(g, ids) {
+    var s = g.DB && g.DB.save, q = g.PKMSVVBigUpdateQA;
+    if (!s || !q || !s.pkmsvvIncubator || !s.pkmsvvIncubator.eggs) return 0;
+    var eggs = s.pkmsvvIncubator.eggs, n = 0;
+    Object.keys(eggs).forEach(function (id) {
+      if (ids && ids.indexOf(id) < 0) return;
+      var e = eggs[id], goal = q.goalFor(e);
+      if (e && Number.isInteger(goal) && e.kills < goal) { e.kills = goal; n++; }
+    });
+    if (n) { try { q.incubator(s); g.DB.commit(true); } catch (e) { } }
+    return n;
+  }
+  function hatchTick(g) {
+    var panel = document.querySelector('[data-recruit-egg-panel]'), q = g.PKMSVVBigUpdateQA;
+    if (!panel || !q) return;
+    var s = g.DB && g.DB.save, eggs = s && s.pkmsvvIncubator && s.pkmsvvIncubator.eggs;
+    if (!eggs) return;
+    function rerender() { try { q.renderIncubator(panel.parentNode, true); } catch (e) { } }
+    var btns = panel.querySelectorAll('[data-recruit-egg]'), pending = 0;
+    for (var i = 0; i < btns.length; i++) {
+      var id = btns[i].getAttribute('data-recruit-egg'), e = eggs[id];
+      if (!e || e.kills >= q.goalFor(e)) continue;
+      pending++;
+      if (btns[i].parentNode.querySelector('[data-gm-hatch="' + id + '"]')) continue;
+      var b = document.createElement('button');
+      b.type = 'button'; b.className = 'btn small gold'; b.setAttribute('data-gm-hatch', id); b.textContent = '⚡ Xong ngay';
+      b.addEventListener('click', (function (eid) { return function () {
+        if (finishEggs(g, [eid])) { say('Trứng đã ấp xong, bấm "Nở trứng" để nhận.'); rerender(); }
+      }; })(id));
+      btns[i].parentNode.insertBefore(b, btns[i]);
+    }
+    var all = panel.querySelector('[data-gm-hatchall]');
+    if (pending && !all) {
+      all = document.createElement('button');
+      all.type = 'button'; all.className = 'btn small gold'; all.setAttribute('data-gm-hatchall', '1'); all.textContent = '⚡ Ấp xong TẤT CẢ trứng';
+      all.addEventListener('click', function () {
+        var n = finishEggs(g, null);
+        if (n) { say('Đã ấp xong ' + n + ' trứng, bấm "Nở trứng" để nhận.'); rerender(); }
+      });
+      var hero = panel.querySelector('.pkmsvv-incubator-hero');
+      panel.insertBefore(all, hero ? hero.nextSibling : panel.firstChild);
+    } else if (!pending && all) all.remove();
+  }
   function tick() {
     installHooks();
     var g = G_();
@@ -221,6 +343,8 @@
     } catch (e) { }
 
     try { incubatorTick(g); } catch (e) { }
+    try { arenaTick(g); } catch (e) { }
+    try { hatchTick(g); } catch (e) { }
 
     // buttons the game greys out because tickets / coins are short
     try {
@@ -231,6 +355,15 @@
       if (S.freeBerry) {
         var bb = document.querySelectorAll('[data-berry-buy][disabled]');
         for (var j = 0; j < bb.length; j++) bb[j].removeAttribute('disabled');
+      }
+      if (S.freeComp) {
+        var P = g.PKMSVVPippi, tbs = document.querySelectorAll('[data-pippi-train][disabled]');
+        for (var k2 = 0; k2 < tbs.length; k2++) {
+          var sec = tbs[k2].closest('[data-pippi-skill]');
+          if (!sec || sec.getAttribute('data-pippi-skill-state') === 'max') continue;
+          if (sec.getAttribute('data-pippi-skill') === 'cousin' && P && P.cousinStoryReady && !P.cousinStoryReady(g.DB && g.DB.save)) continue;
+          tbs[k2].disabled = false; tbs[k2].textContent = 'Nâng cấp +1 (miễn phí)';
+        }
       }
       if (S.freeGacha) {
         ['pull-1', 'pull-10', 'pull-10b', 'pull-100', 'pull-100b'].forEach(function (id) {
@@ -312,7 +445,7 @@
     bub = el('div', 'gm-bub', 'GM');
     panel = el('div', 'gm-panel');
     head = el('div', 'gm-head');
-    head.appendChild(el('span', '', 'GM Tool'));
+    head.appendChild(el('span', '', 'GM Tool <small style="opacity:.7;font-weight:600">v3</small>'));
     var x = el('button', 'gm-x', '✕'); x.type = 'button';
     head.appendChild(x);
     body = el('div', 'gm-body');
@@ -325,6 +458,13 @@
       function () { return S.freeInc; }, function (v) { S.freeInc = v; say(v ? 'Nâng cấp kho miễn phí: BẬT' : 'Nâng cấp kho miễn phí: TẮT'); }));
     body.appendChild(sw('Chiêu mộ miễn phí', 'Gacha ×1, ×10, ×100: không tốn vé vàng / vé tím.',
       function () { return S.freeGacha; }, function (v) { S.freeGacha = v; say(v ? 'Chiêu mộ miễn phí: BẬT' : 'Chiêu mộ miễn phí: TẮT'); }));
+    body.appendChild(sw('Chiêu mộ ra Huyền thoại', 'Mở toàn bộ Pokédex cho pool Chiêu mộ: Huyền thoại chưa hạ gục vẫn ra, bảo hiểm 150 lượt hoạt động.',
+      function () { return S.dexAll; }, function (v) { S.dexAll = v; say(v ? 'Chiêu mộ mở toàn Pokédex: BẬT' : 'Chiêu mộ mở toàn Pokédex: TẮT'); }));
+    body.appendChild(sw('Quay Arena miễn phí', 'Máy Sức mạnh Đặc biệt (Mega, Dynamax, Z, Tera…): không tốn Điểm Arena.',
+      function () { return S.freeArena; }, function (v) { S.freeArena = v; say(v ? 'Quay Arena miễn phí: BẬT' : 'Quay Arena miễn phí: TẮT'); }));
+    body.appendChild(sw('Nâng cấp Bạn đồng hành miễn phí', 'Pippi (Phòng nghiên cứu → Bạn đồng hành): nâng kỹ năng không cần điểm huấn luyện / Thân thiết.',
+      function () { return S.freeComp; }, function (v) { S.freeComp = v; say(v ? 'Nâng cấp bạn đồng hành: BẬT' : 'Nâng cấp bạn đồng hành: TẮT'); }));
+    body.appendChild(el('div', 'gm-hint', 'Ấp trứng: mở màn Máy ấp trứng, mỗi trứng có nút ⚡ Xong ngay (rồi bấm Nở trứng).'));
     body.appendChild(seg('Tốc độ chiến đấu', 'Chỉ khi chơi một mình.', [1, 3, 5], function (v) { return '×' + v; },
       function () { return S.speed; }, function (v) { S.speed = v; say('Tốc độ: ×' + v); tick(); }));
     body.appendChild(seg('Sát thương', 'Nhân sát thương lên quái. Chỉ khi chơi một mình.', [1, 5, 10], function (v) { return '×' + v; },
