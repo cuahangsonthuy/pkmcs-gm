@@ -1,0 +1,43 @@
+name: Build GM Tool (PKMSVV)
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: "Direct download link of the ORIGINAL apk (leave empty to use the .apk attached to this repo's latest Release)"
+        required: false
+        default: ""
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get original APK
+        env:
+          APK_URL: ${{ inputs.apk_url }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ -n "$APK_URL" ]; then
+            curl -L --fail -o game.apk "$APK_URL"
+          elif [ ! -f game.apk ]; then
+            gh release download --repo "$GITHUB_REPOSITORY" --pattern '*.apk' --output game.apk --clobber
+          fi
+          ls -l game.apk
+          unzip -l game.apk | grep -q "assets/public/index.html"
+      - name: Patch, align and sign
+        run: |
+          set -euo pipefail
+          node --check gmtool.js
+          BT=$(ls -d "$ANDROID_SDK_ROOT"/build-tools/* | sort -V | tail -1)
+          python3 patch_apk.py game.apk patched.apk gmtool.js
+          keytool -genkeypair -keystore gm.jks -storepass gmtool123 -keypass gmtool123 \
+            -alias gm -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=GMTool"
+          "$BT"/zipalign -p -f 4 patched.apk aligned.apk
+          mkdir -p result
+          "$BT"/apksigner sign --ks gm.jks --ks-pass pass:gmtool123 --key-pass pass:gmtool123 --out result/PKMCS-GMTool.apk aligned.apk
+          "$BT"/apksigner verify --verbose result/PKMCS-GMTool.apk
+          ls -l result
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PKMCS-GMTool-v1
+          path: result/PKMCS-GMTool.apk
