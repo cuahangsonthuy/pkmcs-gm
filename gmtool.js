@@ -2,6 +2,8 @@
  * Loaded after js/app.min.js (see patch_apk.py). Everything hangs off the game's global `G`.
  *
  *  - Free Kecleon shop purchases          (G.Shop.buy)
+ *  - Free Berry purchases                 (G.PKMSVVBerry.buy)
+ *  - Free egg-incubator (storage) upgrade (Co-op Coins are lent, then refunded)
  *  - Free Gacha recruiting, both tickets  (G.Gacha.pull / costOf)
  *  - Battle speed x1 / x3 / x5            (G.Game.debugSpeed)
  *  - Damage x1 / x5 / x10                 (G.Enemy.prototype.hurt)
@@ -17,7 +19,7 @@
 
   // ------------------------------------------------------------------ settings
   var KEY = 'gmtool.v1';
-  var S = { freeShop: false, freeGacha: false, speed: 1, dmg: 1, scale: 1, side: 'R', y: 0.35, open: false };
+  var S = { freeShop: false, freeBerry: false, freeInc: false, freeGacha: false, speed: 1, dmg: 1, scale: 1, side: 'R', y: 0.35, open: false };
   try { var raw = localStorage.getItem(KEY); if (raw) { var o = JSON.parse(raw); for (var k in S) if (o && o[k] !== undefined) S[k] = o[k]; } } catch (e) { }
   if ([1, 3, 5].indexOf(S.speed) < 0) S.speed = 1;
   if ([1, 5, 10].indexOf(S.dmg) < 0) S.dmg = 1;
@@ -105,6 +107,33 @@
     sh.__gm = true;
   }
 
+
+  function hookBerry(g) {
+    var b = g.PKMSVVBerry;
+    if (!b || b.__gm || typeof b.buy !== 'function') return;
+    var orig = b.buy;
+    var wrapped = function (id) {
+      var s = g.DB && g.DB.save;
+      if (!S.freeBerry || !s) return orig.apply(this, arguments);
+      var price = 0;
+      try { var t = b.byId && b.byId[id]; price = (t && +t.price) || 0; } catch (e) { }
+      var before = s.coins;
+      if (Number.isSafeInteger(before) && price > before) s.coins = price;   // lend only what is missing
+      var ok = false;
+      try { ok = orig.apply(this, arguments); }
+      finally {
+        if (Number.isSafeInteger(before)) {
+          s.coins = before;                                                  // net price: 0
+          if (ok) { try { g.DB.commit(true); } catch (e) { } }
+        }
+        refreshCoins();
+      }
+      if (ok) say('Mua Berry miễn phí: ' + id);
+      return ok;
+    };
+    try { b.buy = wrapped; wrapped.__gm = true; b.__gm = (b.buy === wrapped); } catch (e) { }
+  }
+
   function hookDamage(g) {
     var E = g.Enemy;
     if (!E || !E.prototype || E.prototype.hurt.__gm) return;
@@ -124,11 +153,51 @@
     if (!g) return;
     try { hookGacha(g); } catch (e) { }
     try { hookShop(g); } catch (e) { }
+    try { hookBerry(g); } catch (e) { }
     try { hookDamage(g); } catch (e) { }
   }
 
   // ------------------------------------------------------------------ periodic enforcement
   var speedApplied = false;
+
+  // ---- egg incubator upgrade (the game's "Kho" = egg storage). The upgrade button lives in a closure, so
+  // it cannot be wrapped: lend the missing Co-op Coins while the button is on screen, refund after the level rises.
+  var incLoan = 0, incLast = null;
+  function incLevel(g, s) {
+    try { var q = g.PKMSVVBigUpdateQA; if (!(q && q.incubator)) return null; var i = q.incubator(s); return i.level == null ? 1 : +i.level; } catch (e) { return null; }
+  }
+  function incubatorTick(g) {
+    var s = g.DB && g.DB.save, q = g.PKMSVVBigUpdateQA;
+    if (!s || !q || !q.INCUBATOR_LEVELS) return;
+    var w = s.pkmsvvCoopLab;
+    var btn = document.querySelector('[data-incubator-level]');
+    var ok = w && w.machineUnlocked === true && Number.isSafeInteger(w.coopCoins);
+    var lvl = incLevel(g, s);
+    function setCoins(v) { s.pkmsvvCoopLab = Object.assign({}, s.pkmsvvCoopLab, { coopCoins: Math.max(0, v) }); try { g.DB.commit(true); } catch (e) { } }
+    if (!S.freeInc || !ok) {
+      if (incLoan > 0 && ok) { setCoins(w.coopCoins - incLoan); }
+      incLoan = 0; incLast = null; return;
+    }
+    if (lvl != null && incLast != null && lvl > incLast) {                  // an upgrade just happened: give the price back
+      var refund = 0;
+      for (var l = incLast; l < lvl; l++) refund += (q.INCUBATOR_LEVELS[l] && q.INCUBATOR_LEVELS[l].cost) || 0;
+      setCoins(w.coopCoins + refund - incLoan);
+      incLoan = 0; incLast = lvl;
+      say('Nâng cấp máy ấp miễn phí (hoàn ' + refund + ' Xu Đồng Đội)');
+      return;
+    }
+    if (lvl != null) incLast = lvl;
+    if (!btn) {                                                             // screen closed: repay what was lent
+      if (incLoan > 0) { setCoins(w.coopCoins - incLoan); incLoan = 0; }
+      return;
+    }
+    var cur = +btn.dataset.incubatorLevel, next = q.INCUBATOR_LEVELS[cur];
+    if (next && w.coopCoins < next.cost) {
+      incLoan += next.cost - w.coopCoins;
+      setCoins(next.cost);
+    }
+    if (btn.disabled && next) btn.disabled = false;
+  }
   function tick() {
     installHooks();
     var g = G_();
@@ -151,11 +220,17 @@
       }
     } catch (e) { }
 
+    try { incubatorTick(g); } catch (e) { }
+
     // buttons the game greys out because tickets / coins are short
     try {
       if (S.freeShop) {
         var b = document.querySelectorAll('[data-pkmk-buy][disabled]');
         for (var i = 0; i < b.length; i++) b[i].removeAttribute('disabled');
+      }
+      if (S.freeBerry) {
+        var bb = document.querySelectorAll('[data-berry-buy][disabled]');
+        for (var j = 0; j < bb.length; j++) bb[j].removeAttribute('disabled');
       }
       if (S.freeGacha) {
         ['pull-1', 'pull-10', 'pull-10b', 'pull-100', 'pull-100b'].forEach(function (id) {
@@ -244,6 +319,10 @@
 
     body.appendChild(sw('Shop: mua miễn phí', 'Kecleon: bấm mua là không mất xu.',
       function () { return S.freeShop; }, function (v) { S.freeShop = v; say(v ? 'Shop miễn phí: BẬT' : 'Shop miễn phí: TẮT'); }));
+    body.appendChild(sw('Berry: mua miễn phí', 'Tab Berry ở shop Kecleon: bấm mua là không mất xu.',
+      function () { return S.freeBerry; }, function (v) { S.freeBerry = v; say(v ? 'Berry miễn phí: BẬT' : 'Berry miễn phí: TẮT'); }));
+    body.appendChild(sw('Nâng cấp kho miễn phí', 'Máy ấp trứng (kho trứng) ở màn Xây dựng: nâng cấp không mất Xu Đồng Đội.',
+      function () { return S.freeInc; }, function (v) { S.freeInc = v; say(v ? 'Nâng cấp kho miễn phí: BẬT' : 'Nâng cấp kho miễn phí: TẮT'); }));
     body.appendChild(sw('Chiêu mộ miễn phí', 'Gacha ×1, ×10, ×100: không tốn vé vàng / vé tím.',
       function () { return S.freeGacha; }, function (v) { S.freeGacha = v; say(v ? 'Chiêu mộ miễn phí: BẬT' : 'Chiêu mộ miễn phí: TẮT'); }));
     body.appendChild(seg('Tốc độ chiến đấu', 'Chỉ khi chơi một mình.', [1, 3, 5], function (v) { return '×' + v; },
