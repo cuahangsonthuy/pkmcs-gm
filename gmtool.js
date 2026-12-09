@@ -244,7 +244,7 @@
   }
   // ---- Arena Points (Mega / Dynamax / Gigantamax / Z / Tera machine). The spin lives in a closure, so lend the
   // missing 100 points while the machine is on screen; after a spend, hand the 100 back.
-  var arLoan = 0, arPrev = null, AR_COST = 100;
+  var arLoan = 0, arPrev = null, arFlag = false, AR_COST = 100;
   function arenaTick(g) {
     var s = g.DB && g.DB.save, a = s && s.arenaGacha;
     if (!a || !Number.isSafeInteger(a.points)) { arLoan = 0; arPrev = null; return; }
@@ -252,9 +252,15 @@
     var vis = !!(b && b.isConnected && b.getBoundingClientRect().width > 0);
     function setPts(v, commit) { a.points = Math.max(0, v); if (commit) { try { g.DB.commit(true); } catch (e) { } } }
     if (!S.freeArena || !vis) {
-      if (arLoan > 0) { setPts(a.points - arLoan, true); }
-      arLoan = 0; arPrev = null; return;
+      var dirty = arLoan > 0 || arFlag;
+      if (arLoan > 0) setPts(a.points - arLoan, false);
+      if (arFlag) s.pkmsvvChapter7Seen = false;                          // give the story lock back
+      arLoan = 0; arFlag = false; arPrev = null;
+      if (dirty) { try { g.DB.commit(true); } catch (e) { } }
+      return;
     }
+    // The machine is story-locked until the first Champion (Chapter 8) falls: open it only while this screen is up.
+    if (s.pkmsvvChapter7Seen !== true) { s.pkmsvvChapter7Seen = true; arFlag = true; }
     if (arPrev != null && a.points < arPrev) {                // the game just charged a spin / purchase
       setPts(a.points + AR_COST - arLoan, true);
       arLoan = 0;
@@ -269,6 +275,7 @@
     try {
       var g = G_(), s = g && g.DB && g.DB.save;
       if (!s) return;
+      if (arFlag) { s.pkmsvvChapter7Seen = false; arFlag = false; g.DB.commit(true); }
       if (arLoan > 0 && s.arenaGacha) { s.arenaGacha.points = Math.max(0, s.arenaGacha.points - arLoan); arLoan = 0; arPrev = null; g.DB.commit(true); }
       if (incLoan > 0 && s.pkmsvvCoopLab) { s.pkmsvvCoopLab = Object.assign({}, s.pkmsvvCoopLab, { coopCoins: Math.max(0, s.pkmsvvCoopLab.coopCoins - incLoan) }); incLoan = 0; g.DB.commit(true); }
     } catch (e) { }
@@ -445,7 +452,7 @@
     bub = el('div', 'gm-bub', 'GM');
     panel = el('div', 'gm-panel');
     head = el('div', 'gm-head');
-    head.appendChild(el('span', '', 'GM Tool <small style="opacity:.7;font-weight:600">v3</small>'));
+    head.appendChild(el('span', '', 'GM Tool <small style="opacity:.7;font-weight:600">v3.1</small>'));
     var x = el('button', 'gm-x', '✕'); x.type = 'button';
     head.appendChild(x);
     body = el('div', 'gm-body');
